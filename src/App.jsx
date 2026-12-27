@@ -117,6 +117,28 @@ const INITIAL_CONVERSATIONS = [
 // ---- Local persistence (browser localStorage, no server) ----
 // Bump the version if the saved data shape changes; old data is then ignored, not crashed on.
 const STORAGE_KEY = "memmap:v1";
+const DOCS_KEY = "memmap:docs:v1"; // document text lives apart, so a big PDF can never stop chats and themes from saving
+
+// Debounced writer. Core data (chats, themes, knowledge base) is always saved first; documents are best-effort.
+function persist(s) {
+  const { docsByConv, ...core } = s;
+  let ok = true;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, ...core }));
+  } catch {
+    // storage full: retry without the bulky per-message extras so themes and memory are never lost
+    try {
+      const slim = Object.fromEntries(Object.entries(core.messagesByConv || {}).map(([k, v]) => [k, (v || []).map(({ stats, memory, ...m }) => m)]));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, ...core, messagesByConv: slim }));
+    } catch { ok = false; }
+  }
+  try {
+    localStorage.setItem(DOCS_KEY, JSON.stringify(docsByConv || {}));
+  } catch {
+    try { localStorage.removeItem(DOCS_KEY); } catch {}
+  }
+  return ok;
+}
 
 function loadSaved() {
   try {
@@ -127,6 +149,12 @@ function loadSaved() {
     // make sure exactly one conversation is active
     const activeIdx = d.conversations.findIndex((c) => c.active);
     d.conversations = d.conversations.map((c, i) => ({ ...c, active: i === (activeIdx >= 0 ? activeIdx : 0) }));
+    try { const dr = localStorage.getItem(DOCS_KEY); if (dr) d.docsByConv = JSON.parse(dr); } catch {}
+    // never trust the shape: a missing or damaged part must not crash the app
+    const obj = (x) => (x && typeof x === "object" && !Array.isArray(x) ? x : {});
+    d.messagesByConv = obj(d.messagesByConv); d.themesByConv = obj(d.themesByConv); d.countByConv = obj(d.countByConv);
+    d.forkContextByConv = obj(d.forkContextByConv); d.docsByConv = obj(d.docsByConv);
+    d.globalRepository = Array.isArray(d.globalRepository) ? d.globalRepository.filter((t) => t && typeof t.name === "string" && t.id != null) : [];
     return d;
   } catch {
     return null;
@@ -136,6 +164,7 @@ function loadSaved() {
 const SAVED = loadSaved();
 
 export default function App() {
+  const [sidebarOpen, setSidebarOpen] = useState(false); // mobile drawer
   const [conversations, setConversations] = useState(SAVED?.conversations ?? INITIAL_CONVERSATIONS);
   const [messagesByConv, setMessagesByConv] = useState(SAVED?.messagesByConv ?? { 1: [] });
   const [themesByConv, setThemesByConv] = useState(SAVED?.themesByConv ?? { 1: [] });
@@ -186,6 +215,7 @@ export default function App() {
   }
 
   const isSendingRef = useRef(false);
+  const abortRef = useRef(null); // lets the Stop button cancel a reply in progress
   const isDetectingRef = useRef(false);
 
   const activeConv = conversations.find((c) => c.active);
@@ -213,17 +243,22 @@ export default function App() {
     { bg: "#fbefe8", text: "#9a3412", border: "#efc9b6", dot: "#c2410c" },
   ];
 
-  // Save everything whenever it changes
+  // Save when things settle (not on every streamed word), and always when the tab is hidden or closed
+  const [storageWarn, setStorageWarn] = useState(false);
+  const pendingSaveRef = useRef(null);
   useEffect(() => {
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ v: 1, conversations, messagesByConv, themesByConv, countByConv, globalRepository, forkContextByConv, docsByConv })
-      );
-    } catch {
-      // storage full or blocked (private mode): the app keeps working, it just won't persist
-    }
+    const snapshot = { conversations, messagesByConv, themesByConv, countByConv, globalRepository, forkContextByConv, docsByConv };
+    pendingSaveRef.current = snapshot;
+    const t = setTimeout(() => { setStorageWarn(!persist(snapshot)); pendingSaveRef.current = null; }, 400);
+    return () => clearTimeout(t);
   }, [conversations, messagesByConv, themesByConv, countByConv, globalRepository, forkContextByConv, docsByConv]);
+  useEffect(() => {
+    const flush = () => { if (pendingSaveRef.current) { persist(pendingSaveRef.current); pendingSaveRef.current = null; } };
+    const onVis = () => { if (document.visibilityState === "hidden") flush(); };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVis);
+    return () => { window.removeEventListener("pagehide", flush); document.removeEventListener("visibilitychange", onVis); };
+  }, []);
 
   function switchConversation(id) {
     setConversations((prev) => prev.map((c) => ({ ...c, active: c.id === id })));
@@ -266,29 +301,33 @@ export default function App() {
     setShowRepository(false);
   }
 
-  async function sendMessage() {
-    if ((!input.trim() && !pendingDocs.length) || isSendingRef.current || !activeId) return;
+  // override = { base, text, attachments }: used by Regenerate, which resends the last question on a trimmed history
+  async function sendMessage(override) {
+    const ov = override && Array.isArray(override.base) ? override : null;
+    if ((!ov && !input.trim() && !pendingDocs.length) || isSendingRef.current || !activeId) return;
     isSendingRef.current = true;
+    const ac = new AbortController();
+    abortRef.current = ac;
     setIsLoading(true);
 
     const convId = activeId;
-    const newDocs = pendingDocs;
+    const newDocs = ov ? [] : pendingDocs;
     const userMsg = {
       role: "user",
-      content: input.trim() || "Summarize the attached document and list the key points.",
+      content: ov ? ov.text : input.trim() || "Summarize the attached document and list the key points.",
+      ...(ov && ov.attachments?.length ? { attachments: ov.attachments } : {}),
       ...(newDocs.length
         ? { attachments: newDocs.map((d) => ({ name: d.name, excerpt: d.text.slice(0, 1200), truncated: d.truncated, pages: d.pages, pagesRead: d.pagesRead })) }
         : {}),
     };
-    const newMessages = [...(messagesByConv[convId] || []), userMsg];
+    const newMessages = [...(ov ? ov.base : messagesByConv[convId] || []), userMsg];
     const chatDocs = [...(docsByConv[convId] || []), ...newDocs.filter((d) => !(docsByConv[convId] || []).some((x) => x.name === d.name))];
     if (newDocs.length) setDocsByConv((prev) => ({ ...prev, [convId]: chatDocs }));
-    setPendingDocs([]);
-    setDocError("");
+    if (!ov) { setPendingDocs([]); setDocError(""); }
     const useSearch = webSearch && !IS_LOCAL;
 
     setMessagesByConv((prev) => ({ ...prev, [convId]: newMessages }));
-    setInput("");
+    if (!ov) setInput("");
     setCountByConv((prev) => ({ ...prev, [convId]: (prev[convId] || 0) + 1 }));
 
     setConversations((prev) =>
@@ -299,7 +338,11 @@ export default function App() {
       )
     );
 
+    let timedOut = false;
+    let stallTimer = null;
+    const armStall = () => { clearTimeout(stallTimer); stallTimer = setTimeout(() => { timedOut = true; ac.abort(); }, 60000); };
     try {
+      armStall(); // no response, or a stream that goes silent, for 60s ends the turn instead of hanging forever
       const t0 = performance.now();
       let tFirst = null;
       let evalCount = 0;
@@ -308,6 +351,7 @@ export default function App() {
       const response = await fetch(OLLAMA_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: ac.signal,
         body: JSON.stringify({
           model: CHAT_MODEL,
           messages: withDocs(withForkContext(newMessages, forkContextByConv[convId]?.contextText), chatDocs),
@@ -318,8 +362,13 @@ export default function App() {
         }),
       });
 
-      if (response.status === 429) throw new Error("busy");
+      if (response.status === 429) {
+        const j = await response.json().catch(() => ({}));
+        throw new Error(String(j?.error || "").startsWith("Too many") ? "toomany" : "busy");
+      }
+      if (response.status === 413) throw new Error("toolong");
       if (!response.ok) throw new Error("Ollama not responding");
+      armStall();
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -375,19 +424,26 @@ export default function App() {
       };
 
       try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          lineBuf += decoder.decode(value, { stream: true });
-          const lines = lineBuf.split("\n");
-          lineBuf = lines.pop() ?? ""; // keep a half-received line for the next chunk
-          lines.forEach(handleLine);
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            armStall();
+            if (done) break;
+            lineBuf += decoder.decode(value, { stream: true });
+            const lines = lineBuf.split("\n");
+            lineBuf = lines.pop() ?? ""; // keep a half-received line for the next chunk
+            lines.forEach(handleLine);
+          }
+          handleLine(lineBuf);
+        } catch (e) {
+          if (e?.name !== "AbortError") throw e; // Stop pressed: keep what is on screen
         }
-        handleLine(lineBuf);
         const tNetworkDone = performance.now();
-        // let the reveal catch up before finishing
-        while (shown < assistantContent.length) await new Promise((r) => setTimeout(r, 25));
-        paint();
+        if (timedOut && !assistantContent) throw new Error("timeout");
+        // let the reveal catch up before finishing (Stop cuts it short and keeps what is on screen)
+        while (shown < assistantContent.length && !ac.signal.aborted) await new Promise((r) => setTimeout(r, 25));
+        if (ac.signal.aborted) assistantContent = assistantContent.slice(0, shown);
+        if (assistantContent || !ac.signal.aborted) paint();
         tEndOverride = tNetworkDone;
       } finally {
         clearInterval(ticker);
@@ -425,14 +481,49 @@ export default function App() {
         }
       }
     } catch (err) {
-      setMessagesByConv((prev) => ({
+      const isTimeout = err?.message === "timeout" || (timedOut && err?.name === "AbortError");
+      const ERRORS = {
+        busy: "Both AI models are rate-limited right now because this is a free shared demo. Please try again in about a minute. Your message is still in the chat.",
+        toomany: "Lots of people are using this demo from the same network right now. Give it about a minute, then try again. Your message is still in the chat.",
+        toolong: "This conversation or document is too long for the free demo. Start a new chat and fork your themes into it to keep your memory.",
+        timeout: "The model took too long to answer, so I stopped waiting. Please try again. Your message is still in the chat.",
+      };
+      if (err?.name !== "AbortError" || isTimeout) setMessagesByConv((prev) => ({
         ...prev,
-        [convId]: [...(prev[convId] || []), { role: "assistant", content: err?.message === "busy" ? "Both AI models are rate-limited right now because this is a free shared demo. Please try again in about a minute. Your message is still in the chat." : IS_LOCAL ? "Something went wrong. Is Ollama running? Run: ollama serve" : "Something went wrong reaching the model. Please try again." }],
+        [convId]: [...(prev[convId] || []), { role: "assistant", content: isTimeout ? ERRORS.timeout : ERRORS[err?.message] || (IS_LOCAL ? "Something went wrong. Is Ollama running? Run: ollama serve" : "Something went wrong reaching the model. Please try again.") }],
       }));
     } finally {
+      clearTimeout(stallTimer);
       setIsLoading(false);
       isSendingRef.current = false;
+      abortRef.current = null;
     }
+  }
+
+  function stopGeneration() { abortRef.current?.abort(); }
+
+  // the last question and where it sits (skipping a trailing assistant reply)
+  function lastUserTurn() {
+    const msgs = messagesByConv[activeId] || [];
+    let i = msgs.length - 1;
+    if (msgs[i]?.role === "assistant") i--;
+    const u = msgs[i];
+    return u && u.role === "user" ? { msgs, i, u } : null;
+  }
+  function regenerateLast() {
+    if (isSendingRef.current) return;
+    const t = lastUserTurn();
+    if (!t) return;
+    const base = t.msgs.slice(0, t.i);
+    setMessagesByConv((prev) => ({ ...prev, [activeId]: base }));
+    sendMessage({ base, text: t.u.content, attachments: t.u.attachments });
+  }
+  function editLast() {
+    if (isSendingRef.current) return;
+    const t = lastUserTurn();
+    if (!t) return;
+    setMessagesByConv((prev) => ({ ...prev, [activeId]: t.msgs.slice(0, t.i) }));
+    setInput(t.u.content);
   }
 
   const NAME_STOPWORDS = new Set(["and", "the", "of", "in", "on", "to", "for", "with", "a", "an", "ai"]);
@@ -444,7 +535,9 @@ export default function App() {
     const b = nameWords(nameB);
     if (a.size === 0 || b.size === 0) return nameA.toLowerCase() === nameB.toLowerCase();
     const overlap = [...a].filter((w) => b.has(w)).length;
-    return overlap / Math.min(a.size, b.size) >= 0.5;
+    if (overlap === a.size && overlap === b.size) return true; // same words
+    // needs at least two shared words, so "Claude Pricing" and "Market Dominance of Claude" stay separate themes
+    return overlap >= 2 && overlap / Math.min(a.size, b.size) >= 0.67;
   }
 
   async function detectThemes(msgs, convId, { full = false } = {}) {
@@ -549,10 +642,13 @@ Rules:
       let raw = "";
       for (let attempt = 0; attempt < 3 && !raw; attempt++) {
         if (attempt > 0) await new Promise((r) => setTimeout(r, attempt === 1 ? 5000 : 15000));
+        const tc = new AbortController();
+        const tt = setTimeout(() => tc.abort(), 45000); // a stalled request must never block theme detection for good
         try {
           const response = await fetch(OLLAMA_URL, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
+            signal: tc.signal,
             body: JSON.stringify({
               model: THEME_MODEL,
               messages: [
@@ -564,13 +660,14 @@ Rules:
           });
           const data = await response.json();
           raw = response.ok ? data.message?.content || "" : "";
-        } catch { raw = ""; }
+        } catch { raw = ""; } finally { clearTimeout(tt); }
       }
       if (!raw) { detectFailedRef.current[convId] = true; return; }
       const jsonMatch = raw.match(/\[[\s\S]*\]/);
       if (!jsonMatch) { detectFailedRef.current[convId] = true; return; }
-      const parsed = JSON.parse(jsonMatch[0]);
-      if (!Array.isArray(parsed)) return;
+      let parsed;
+      try { parsed = JSON.parse(jsonMatch[0]); } catch { detectFailedRef.current[convId] = true; return; }
+      if (!Array.isArray(parsed)) { detectFailedRef.current[convId] = true; return; }
       detectFailedRef.current[convId] = false;
       analyzedRef.current[convId] = msgs.length; // done with these messages, even if no theme came out
 
@@ -713,6 +810,7 @@ Rules:
         return [...updated, ...newThemes];
       });
     } catch (err) {
+      detectFailedRef.current[convId] = true;
       console.error("Theme detection failed:", err);
     } finally {
       const secs = (performance.now() - detectStart) / 1000;
@@ -861,7 +959,16 @@ Rules:
 
   return (
     <div className="app">
+      {storageWarn && (
+        <div className="storage-warn" role="alert">
+          This browser's storage is full, so your latest chats may not be saved. Delete an old chat or document to make room.
+          <button type="button" onClick={() => setStorageWarn(false)} aria-label="Dismiss">×</button>
+        </div>
+      )}
+      <div className={`sidebar-backdrop ${sidebarOpen ? "show" : ""}`} onClick={() => setSidebarOpen(false)} />
       <Sidebar
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
         conversations={conversations}
         onSwitchConversation={switchConversation}
         onDeleteConversation={deleteConversation}
@@ -873,6 +980,7 @@ Rules:
       />
       <div className="main">
         <TopBar
+          onMenu={() => setSidebarOpen(true)}
           title={activeConv?.title || "New chat"}
           view={view}
           onShowChat={handleShowChat}
@@ -904,6 +1012,9 @@ Rules:
             docBusy={docBusy}
             chatDocs={docsByConv[activeId] || []}
             webSearch={webSearch}
+            onStop={stopGeneration}
+            onRegenerate={regenerateLast}
+            onEditLast={editLast}
           />
           {showThemePanel && (
             <ThemePanel

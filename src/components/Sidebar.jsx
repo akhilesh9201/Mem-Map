@@ -1,6 +1,31 @@
-export default function Sidebar({ conversations, onSwitchConversation, onNewChat, onDeleteConversation, onShowHelp, onShowRepository, repositoryCount = 0, activeView }) {
+import { useState, useEffect } from "react";
+
+function useIsMobile() {
+  const [m, setM] = useState(typeof window !== "undefined" ? window.matchMedia("(max-width: 820px)").matches : false);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 820px)");
+    const on = () => setM(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return m;
+}
+
+export default function Sidebar({ conversations, onSwitchConversation, onNewChat, onDeleteConversation, onShowHelp, onShowRepository, repositoryCount = 0, activeView, open = false, onClose }) {
+  // on phones the sidebar is a drawer: close it after any choice
+  const run = (fn) => (...a) => { fn && fn(...a); onClose && onClose(); };
+  onNewChat = run(onNewChat);
+  onShowRepository = run(onShowRepository);
+  onShowHelp = run(onShowHelp);
+  onSwitchConversation = run(onSwitchConversation);
+  const isMobile = useIsMobile();
+  const [query, setQuery] = useState("");
+  // phones: newest chats first, with search (Claude-style recents). Desktop keeps its order.
+  const list = isMobile
+    ? [...conversations].reverse().filter((c) => !query.trim() || (c.title || "").toLowerCase().includes(query.trim().toLowerCase()))
+    : conversations;
   return (
-    <div className="sidebar">
+    <div className={`sidebar ${open ? "open" : ""}`}>
       <div className="sidebar-logo">mem<span>/</span>map</div>
 
       <div className="nav-item" onClick={onNewChat} style={{ cursor: "pointer" }}>
@@ -20,8 +45,11 @@ export default function Sidebar({ conversations, onSwitchConversation, onNewChat
       </div>
 
       <div className="sidebar-divider" />
-      <div className="sidebar-section">Conversations</div>
-      {conversations.map((c) => (
+      <div className="sidebar-section">{isMobile ? "Recents" : "Conversations"}</div>
+      {isMobile && (
+        <input className="sidebar-search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search chats" aria-label="Search chats" />
+      )}
+      {list.map((c) => (
         <div
           key={c.id}
           className={`conv-item ${c.active ? "active" : ""}`}
@@ -42,13 +70,6 @@ export default function Sidebar({ conversations, onSwitchConversation, onNewChat
       ))}
 
       <div className="sidebar-spacer" />
-      <div className="user-row">
-        <div className="user-avatar">AJ</div>
-        <div>
-          <div className="user-name">Akhilesh J</div>
-          <div className="user-sub">Settings</div>
-        </div>
-      </div>
     </div>
   );
 }

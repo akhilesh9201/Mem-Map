@@ -56,7 +56,7 @@ function makeThinkFilter() {
 
 // Basic protection for a shared free-tier key: per-visitor rate limit and size caps.
 // (In-memory, so it is best-effort on serverless, but it stops casual hammering.)
-const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 20);
+const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 60); // generous: a demo room shares one IP, and the model providers have their own limits
 const hits = new Map();
 function tooMany(ip) {
   const now = Date.now();
@@ -119,7 +119,7 @@ async function tryGemini(messages, isTheme, stream) {
       let r = await send(true);
       if (r.status === 400) r = await send(false); // this model may reject the thinking setting
       clearTimeout(timer);
-      if (r.ok) return r;
+      if (r.ok) { r.modelName = modelName; r.cooldownMap = geminiCooldown; return r; }
       const text = await r.text().catch(() => "");
       let wait = 45;
       const m = text.match(/"retryDelay":\s*"(\d+(?:\.\d+)?)s"/);
@@ -179,7 +179,7 @@ async function tryGroq(messages, isTheme, stream) {
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(payload),
       });
-      if (r.ok) return r;
+      if (r.ok) { r.modelName = modelName; r.cooldownMap = groqModelCooldown; return r; }
       const text = await r.text().catch(() => "");
       const wait = r.status === 429 ? Number(r.headers.get("retry-after")) || 20 : 60;
       groqModelCooldown.set(modelName, Date.now() + Math.min(Math.max(wait, 5), 120) * 1000);
@@ -339,7 +339,9 @@ export default async function handler(req, res) {
   }
 
   const ip = String(req.headers["x-forwarded-for"] || "unknown").split(",")[0].trim();
-  if (tooMany(ip)) {
+  // theme detection is triggered by a chat reply, so it does not count against the limit a second time
+  const isThemeCall = (typeof req.body === "object" && req.body && req.body.model === "theme");
+  if (!isThemeCall && tooMany(ip)) {
     res.status(429).json({ error: "Too many requests. Try again in a minute." });
     return;
   }
@@ -420,52 +422,78 @@ export default async function handler(req, res) {
     return;
   }
 
-  // Streaming (chat): translate provider SSE into Ollama-style NDJSON lines
-  res.writeHead(200, {
-    "Content-Type": "application/x-ndjson; charset=utf-8",
-    "Cache-Control": "no-cache, no-transform",
-  });
-  const write = (content, done, more = {}) =>
-    res.write(JSON.stringify({ message: { role: "assistant", content }, done, ...more }) + "\n");
-
-  const reader = upstream.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let outTokens = 0;
-  const filter = makeThinkFilter();
-  const handle = (line) => {
-    const t = line.trim();
-    if (!t.startsWith("data:")) return;
-    const data = t.slice(5).trim();
-    if (data === "[DONE]") return;
-    try {
-      const obj = JSON.parse(data);
-      if (provider === "gemini") {
-        const text = geminiText(obj);
-        if (obj.usageMetadata?.candidatesTokenCount) outTokens = obj.usageMetadata.candidatesTokenCount;
-        if (text) write(text, false);
-      } else {
-        const delta = obj.choices?.[0]?.delta?.content;
-        const visible = delta ? filter.push(delta) : "";
-        if (visible) write(visible, false);
-      }
-    } catch {}
-  };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      lines.forEach(handle);
+  // Streaming (chat): translate provider SSE into Ollama-style NDJSON lines.
+  // A model that answers 200 but produces no visible text (e.g. reasoning only) is treated as a failure:
+  // it is skipped for a while and the next model/provider is tried, so the user never gets a blank reply.
+  let headersSent = false;
+  const write = (content, done, more = {}) => {
+    if (!headersSent) {
+      res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache, no-transform" });
+      headersSent = true;
     }
-    handle(buffer);
-  } catch {}
-  if (provider === "groq") {
-    const tail = filter.flush();
-    if (tail) write(tail, false);
+    res.write(JSON.stringify({ message: { role: "assistant", content }, done, ...more }) + "\n");
+  };
+
+  const pipeOnce = async (up, prov) => {
+    const reader = up.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let outTokens = 0;
+    let wrote = false;
+    const filter = makeThinkFilter();
+    const emit = (t) => { if (t) { wrote = true; write(t, false); } };
+    const handle = (line) => {
+      const t = line.trim();
+      if (!t.startsWith("data:")) return;
+      const data = t.slice(5).trim();
+      if (data === "[DONE]") return;
+      try {
+        const obj = JSON.parse(data);
+        if (prov === "gemini") {
+          const text = geminiText(obj);
+          if (obj.usageMetadata?.candidatesTokenCount) outTokens = obj.usageMetadata.candidatesTokenCount;
+          emit(text);
+        } else {
+          const delta = obj.choices?.[0]?.delta?.content;
+          emit(delta ? filter.push(delta) : "");
+        }
+      } catch {}
+    };
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        lines.forEach(handle);
+      }
+      handle(buffer);
+    } catch {}
+    if (prov === "groq") emit(filter.flush());
+    return { wrote, outTokens };
+  };
+
+  let cur = upstream, curProvider = provider;
+  let result = await pipeOnce(cur, curProvider);
+  for (let k = 0; k < 3 && !result.wrote; k++) {
+    console.error(`[chat] ${curProvider} ${cur.modelName || ""} returned an empty reply, trying another model`);
+    if (cur.cooldownMap && cur.modelName) cur.cooldownMap.set(cur.modelName, Date.now() + 90_000);
+    let next = null, nextProvider = null;
+    for (const p of order) {
+      next = p === "gemini" ? await tryGemini(messages, isTheme, true) : await tryGroq(messages, isTheme, true);
+      if (next) { nextProvider = p; break; }
+    }
+    if (!next) break;
+    cur = next; curProvider = nextProvider;
+    result = await pipeOnce(cur, curProvider);
   }
-  write("", true, { ...extra, ...(outTokens ? { eval_count: outTokens } : {}) });
+  if (!result.wrote) {
+    if (!headersSent) { res.status(502).json({ error: "Model returned an empty reply. Try again." }); return; }
+    write("", true, { provider: curProvider });
+    res.end();
+    return;
+  }
+  write("", true, { ...extra, provider: curProvider, ...(result.outTokens ? { eval_count: result.outTokens } : {}) });
   res.end();
 }

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const SHOW_ENTITY_PILLS = false; // undecided feature, flip to true to re-enable
 
@@ -58,6 +58,12 @@ export default function ThemePanel({ themes, isDetecting, isRepository, onClose,
     highlightTimeoutRef.current = setTimeout(() => setHighlightId(null), 1500);
   }
 
+  const [query, setQuery] = useState("");
+  useEffect(() => { setQuery(""); }, [isRepository]);
+  const q = query.trim().toLowerCase();
+  const haystack = (t) => [t.name, t.description, JSON.stringify(t.intent || ""), JSON.stringify(t.impliedNeed || ""), JSON.stringify(t.actionsTaken || "")].join(" ").toLowerCase();
+  const visible = q ? themes.filter((t) => haystack(t).includes(q)) : themes;
+
   return (
     <div className={`theme-panel ${isRepository ? "panel-repo" : "panel-themes"}`}>
       <div className="panel-resize-handle" />
@@ -81,6 +87,14 @@ export default function ThemePanel({ themes, isDetecting, isRepository, onClose,
         </button>
       </div>
 
+      {themes.length > 0 && (
+        <div className="theme-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={isRepository ? "Search knowledge base" : "Search themes"} aria-label={isRepository ? "Search knowledge base" : "Search themes in this chat"} />
+          {query && <button type="button" className="theme-search-clear" onClick={() => setQuery("")} aria-label="Clear search">×</button>}
+        </div>
+      )}
+
       <div className="theme-list">
         {isDetecting && (
           <div className="detecting-state">
@@ -95,7 +109,11 @@ export default function ThemePanel({ themes, isDetecting, isRepository, onClose,
           </div>
         )}
 
-        {!isDetecting && themes.map((theme) => {
+        {!isDetecting && q && visible.length === 0 && themes.length > 0 && (
+          <div className="empty-themes"><p>No themes match “{query.trim()}”.</p></div>
+        )}
+
+        {!isDetecting && visible.map((theme) => {
           const isOpen = openId === theme.id;
           const outgoingLinks = isOpen ? getOutgoingLinks(theme, themes) : [];
           const backlinks = isOpen ? getBacklinks(theme, themes) : [];

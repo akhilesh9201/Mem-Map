@@ -36,7 +36,15 @@ const STEPS = [
   },
 ];
 
+import { useState } from "react";
+
 export default function WelcomeModal({ onClose }) {
+  // phones: one step at a time (desktop still shows all three side by side)
+  const [step, setStep] = useState(0);
+  const [dir, setDir] = useState(1);
+  const last = step === STEPS.length - 1;
+  const go = (n) => { setDir(n > step ? 1 : -1); setStep(n); };
+  const cur = STEPS[step];
   return (
     <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
@@ -51,6 +59,33 @@ export default function WelcomeModal({ onClose }) {
               <path d="M18 6L6 18M6 6l12 12"/>
             </svg>
           </button>
+        </div>
+
+        <div className="welcome-stepper">
+          <div className="welcome-stage" key={step} data-dir={dir > 0 ? "next" : "prev"} aria-live="polite">
+            <div className="welcome-art welcome-art-lg" aria-hidden="true">{cur.art}</div>
+            <div className="welcome-step-num">Step {step + 1} of {STEPS.length}</div>
+            <div className="welcome-step-title">{cur.title}</div>
+            <div className="welcome-step-text">{cur.text}</div>
+            {last && (
+              <div className="privacy-note">
+                Your chats and themes stay in this browser. To write replies, your messages are sent to AI models hosted by Google (Gemini) and Groq, which may use them to improve their services.
+              </div>
+            )}
+          </div>
+          <div className="welcome-dots" role="tablist" aria-label="Steps">
+            {STEPS.map((s, i) => (
+              <button key={s.title} type="button" role="tab" aria-selected={i === step} aria-label={`Step ${i + 1}: ${s.title}`} className={`welcome-dot ${i === step ? "on" : ""}`} onClick={() => go(i)} />
+            ))}
+          </div>
+          <div className="welcome-nav">
+            {step > 0 ? (
+              <button type="button" className="welcome-btn ghost" onClick={() => go(step - 1)}>Back</button>
+            ) : (
+              <button type="button" className="welcome-btn ghost" onClick={onClose}>Skip</button>
+            )}
+            <button type="button" className="welcome-btn" onClick={() => (last ? onClose() : go(step + 1))}>{last ? "Start chatting" : "Next"}</button>
+          </div>
         </div>
 
         <ol className="welcome-steps">

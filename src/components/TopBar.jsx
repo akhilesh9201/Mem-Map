@@ -9,13 +9,16 @@ const ThemesIcon = () => (
   </svg>
 );
 
-export default function TopBar({ title, view, onShowChat, onViewThemes, onShowRepository, isDetecting, lastDetectSecs, themeCount, repositoryCount }) {
+export default function TopBar({ onMenu, title, view, onShowChat, onViewThemes, onShowRepository, isDetecting, lastDetectSecs, themeCount, repositoryCount }) {
   const tabs = [
     { id: "themes", label: "Themes", icon: <ThemesIcon />, onClick: onViewThemes, count: themeCount, busy: isDetecting },
   ];
 
   return (
     <div className="topbar">
+      <button type="button" className="menu-btn" onClick={onMenu} aria-label="Open menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
       <div className="topbar-title">{title}</div>
       <div className="topbar-actions">
         <div className="view-tabs" role="tablist" aria-label="View">
